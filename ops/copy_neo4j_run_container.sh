@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run in a user terminal with Docker access or interactive sudo privileges.
 # Creates a fresh target; never stops, deletes, or writes to the source.
+# CPU/RAM quotas and JVM memory overrides are left to the deployment/image.
 set -euo pipefail
 if [[ $# -eq 1 && "$1" == '--help' ]]; then
   printf '%s\n' '用法: bash ops/copy_neo4j_run_container.sh <runId> [目标数据库名]' \
@@ -81,14 +82,10 @@ copy_report_dir="$copy_root/data/neo4j-run-copies/$copy_run_id/$copy_stamp"
 mkdir -p "$copy_report_dir"
 export NEO4J_AUTH="neo4j/$TARGET_NEO4J_PASSWORD"
 "${copy_docker[@]}" run -d --name "$copy_container" --restart unless-stopped \
-  --memory 3g --cpus 2 \
   -p 127.0.0.1:48474:7474 -p 127.0.0.1:48687:7687 \
   --mount "type=volume,source=$copy_volume,target=/data" \
   --env NEO4J_AUTH \
-  --env "NEO4J_initial_dbms_default__database=$copy_target_database" \
-  --env NEO4J_server_memory_heap_initial__size=512m \
-  --env NEO4J_server_memory_heap_max__size=1g \
-  --env NEO4J_server_memory_pagecache_size=512m "$copy_image"
+  --env "NEO4J_initial_dbms_default__database=$copy_target_database" "$copy_image"
 unset NEO4J_AUTH
 COPY_TARGET_DATABASE="$copy_target_database" ./run_in_lade.sh python -B - <<'PY'
 import os,time

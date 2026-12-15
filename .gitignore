@@ -34,3 +34,5 @@ id_ed25519*
 data/checkpoints/*.json
 data/generated/
 lys-warehouse-design-20261027/
+
+docs/

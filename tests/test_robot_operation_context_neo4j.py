@@ -102,7 +102,7 @@ CREATE (:AgentState {id:$p+':foreign-state', run_id:$p+':other', robot_node_id:$
     def test_all_queries_compile_and_execute_with_future_and_scope_isolation(self):
         context, records = execute_context(self.tx, self.options)
         self.assertTrue(all(record['status'] == 'ok' for record in records), records)
-        self.assertEqual(len(records), 14)
+        self.assertEqual(len(records), 28)
         self.assertEqual(context['tick'], 10)
         q = context['queries']
         self.assertEqual(q['w0']['rows'][0]['self_state']['tick'], 8)
@@ -127,7 +127,7 @@ CREATE (:AgentState {id:$p+':foreign-state', run_id:$p+':other', robot_node_id:$
 
     def test_explain_all_queries(self):
         _, records = execute_context(self.tx, replace(self.options, explain=True))
-        self.assertEqual(len(records), 14)
+        self.assertEqual(len(records), 28)
         self.assertTrue(all(r['status'] == 'ok' for r in records), records)
 
     def test_auto_commit_query_continues_after_a_server_syntax_error(self):
@@ -301,6 +301,69 @@ MATCH (latest:DispatchState {id:$p+':dispatch:9'}) SET latest.ports_json='{"IN-1
         context, records = execute_context(self.tx, replace(self.options, selection='w13'))
         self.assertTrue(all(r['status'] == 'ok' for r in records), records)
         self.assertEqual(context['queries']['w13']['quality']['port_trends']['IN-1']['observed_delta'], 1)
+
+    def test_extended_fleet_queries_keep_missing_and_future_samples_unknown(self):
+        context,records=execute_context(self.tx,replace(self.options,selection='fleet_overview'))
+        self.assertTrue(all(r['status']=='ok' for r in records),records)
+        q=context['queries']
+        stages={row['stage']:row for row in q['w14']['rows']}
+        self.assertEqual(stages['idle']['robot_count'],2)
+        self.assertEqual(stages[None]['sampled_count'],0)
+        self.assertEqual(stages[None]['fresh_count'],0)
+        self.assertEqual([row['robot_id'] for row in q['w15']['rows']],[2])
+        self.assertEqual(q['w16']['rows'][0]['distance_m'],5)
+        self.assertEqual(q['w16']['rows'][0]['observed_tick'],8)
+
+    def test_extended_state_metrics_use_past_adjacent_samples(self):
+        self.tx.run('''
+CREATE (:AgentState {id:$p+':sample:5',run_id:$p,robot_node_id:$p+':robot:1',
+  robot_id:1,tick:5,stage:'moving',x:3.0,y:4.0,battery:70.0,task_id:'OLD'})
+''',p=self.prefix).consume()
+        context,records=execute_context(self.tx,replace(self.options,selection='w18-w20'))
+        self.assertTrue(all(r['status']=='ok' for r in records),records)
+        q=context['queries']
+        changes=q['w18']['rows'][0]
+        self.assertEqual(changes['sample_count'],2)
+        self.assertEqual(changes['transitions'],[
+            dict(from_tick=5,through_tick=8,from_task_id='OLD',to_task_id=None)])
+        motion=q['w19']['rows'][0]
+        self.assertEqual(motion['sampled_path_length_m'],5)
+        self.assertEqual(motion['max_gap_ticks'],3)
+        soc=q['w20']['rows'][0]
+        self.assertEqual(soc['observed_soc_gain'],10)
+        self.assertEqual(soc['observed_soc_drop'],0)
+        self.assertEqual(soc['last_observed_tick'],8)
+
+    def test_extended_events_dispatch_and_stats_exclude_future_and_foreign_rows(self):
+        self.tx.run('''
+CREATE (:RuntimeEvent {id:$p+':assign:7',run_id:$p,robot_node_id:$p+':robot:1',
+  task_id:'T',tick:7,type:'task_assigned'})
+CREATE (:RuntimeEvent {id:$p+':assigned:12',run_id:$p,task_id:'T',tick:12,type:'task_assigned'})
+CREATE (:RuntimeEvent {id:$p+':done:7',run_id:$p,robot_node_id:$p+':robot:1',task_id:'T',tick:7,type:'shipped'})
+CREATE (:RuntimeEvent {id:$p+':done:12',run_id:$p,robot_node_id:$p+':robot:1',task_id:'T',tick:12,type:'shipped'})
+CREATE (:RuntimeEvent {id:$p+':foreign:7',run_id:$p+':other',tick:7,type:'FOREIGN'})
+CREATE (:Handoff {id:$p+':handoff:7',run_id:$p,task_id:'T',tick:7,donor_id:1,receiver_id:2,goods_id:'A'})
+CREATE (:DispatchState {id:$p+':dispatch:12',run_id:$p,tick:12,commit_seq:12,pending_json:'["FUTURE"]'})
+CREATE (:RunStat {id:$p+':stat:7',run_id:$p,tick:7,commit_seq:7,counts_json:'{"idle":2}',metrics_json:'{}'})
+CREATE (:RunStat {id:$p+':stat:12',run_id:$p,tick:12,commit_seq:12,counts_json:'{"idle":999}',metrics_json:'{}'})
+WITH 1 AS ignored
+MATCH (d:DispatchState {id:$p+':dispatch:9'})
+SET d.active_jobs_json='[{"robot_id":1,"task_id":"T"},{"robot_id":2,"task_id":"OTHER"}]',
+    d.robots_json='{"count":3,"stage_counts":{"idle":2}}'
+''',p=self.prefix).consume()
+        context,records=execute_context(self.tx,replace(self.options,
+            selection='w17,w21-w27',task_ids=('T',)))
+        self.assertTrue(all(r['status']=='ok' for r in records),records)
+        q=context['queries']
+        self.assertEqual([row['tick'] for row in q['w17']['rows'][0]['assignment_events']],[7])
+        self.assertNotIn('FOREIGN',[row['event_type'] for row in q['w22']['rows']])
+        self.assertEqual(q['w23']['rows'][0]['robot_id'],1)
+        self.assertEqual(q['w23']['rows'][0]['completion_event_count'],1)
+        self.assertEqual(q['w24']['rows'][0]['observed_pending_count'],1)
+        self.assertEqual(q['w25']['rows'][0]['matching_jobs'],[dict(robot_id=1,task_id='T')])
+        self.assertEqual(q['w25']['rows'][0]['fleet_robot_summary']['count'],3)
+        self.assertEqual(q['w26']['rows'][0]['last_observed_tick'],7)
+        self.assertEqual(q['w27']['rows'][0]['counts'],{'idle':2})
 
 
 if __name__ == '__main__':

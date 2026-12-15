@@ -1,5 +1,5 @@
 {
-  "catalog_version": "warehouse-operation-context-v3",
+  "catalog_version": "warehouse-operation-context-v4",
   "queries": [
     {
       "id": "w0",
@@ -125,6 +125,132 @@
       "description": "已记录的出入库工位件数在最近快照中上升还是下降？是否需要重新评估工位选择？",
       "temporal_scope": "event_window",
       "cypher": "MATCH (:Run {id:$run_id})\nMATCH (snapshot:DispatchState {run_id:$run_id})\nWHERE $from_tick < snapshot.tick AND snapshot.tick <= $t\nRETURN snapshot.tick AS observed_tick, snapshot.commit_seq AS commit_seq,\n       snapshot.elapsed AS elapsed, snapshot.ports_json AS ports_json\nORDER BY observed_tick DESC, commit_seq DESC LIMIT $result_fetch_limit",
+      "requires_tasks": false
+    },
+    {
+      "id": "w14",
+      "name": "fleet_stage_summary",
+      "category": "fleet",
+      "description": "全场机器人最近的阶段样本如何分布？哪些样本缺失或陈旧？",
+      "temporal_scope": "as_of",
+      "cypher": "MATCH (:Run {id:$run_id})\nMATCH (robot:Robot {run_id:$run_id})\nCALL {\n  WITH robot\n  OPTIONAL MATCH (exact:AgentState {id:robot.id+':state:'+toString($t),\n      run_id:$run_id, robot_node_id:robot.id, tick:$t})\n  CALL {\n    WITH robot, exact\n    WITH robot WHERE exact IS NULL\n    OPTIONAL MATCH (previous:AgentState {run_id:$run_id, robot_node_id:robot.id})\n    WHERE previous.tick <= $t\n    WITH previous ORDER BY previous.tick DESC, previous.id DESC LIMIT 1\n    RETURN head(collect(previous)) AS fallback\n  }\n  RETURN coalesce(exact,fallback) AS state\n}\n\nRETURN state.stage AS stage, count(robot) AS robot_count,\n       count(state) AS sampled_count,\n       count(CASE WHEN state IS NOT NULL AND $t-state.tick <= $max_peer_age_ticks THEN 1 ELSE null END) AS fresh_count,\n       collect(robot.robot_id) AS robot_ids,\n       min(state.tick) AS oldest_state_tick, max(state.tick) AS newest_state_tick\nORDER BY robot_count DESC, stage",
+      "requires_tasks": false
+    },
+    {
+      "id": "w15",
+      "name": "peer_energy_ranking",
+      "category": "energy",
+      "description": "哪些同伴的已观察电量较低？这些电量样本是否新鲜？",
+      "temporal_scope": "as_of",
+      "cypher": "MATCH (:Run {id:$run_id})\nMATCH (robot:Robot {run_id:$run_id})\nCALL {\n  WITH robot\n  OPTIONAL MATCH (exact:AgentState {id:robot.id+':state:'+toString($t),\n      run_id:$run_id, robot_node_id:robot.id, tick:$t})\n  CALL {\n    WITH robot, exact\n    WITH robot WHERE exact IS NULL\n    OPTIONAL MATCH (previous:AgentState {run_id:$run_id, robot_node_id:robot.id})\n    WHERE previous.tick <= $t\n    WITH previous ORDER BY previous.tick DESC, previous.id DESC LIMIT 1\n    RETURN head(collect(previous)) AS fallback\n  }\n  RETURN coalesce(exact,fallback) AS state\n}\n\nWITH robot,state WHERE robot.robot_id <> $robot_id AND state.battery IS NOT NULL\nRETURN robot.robot_id AS robot_id, robot.type AS robot_type,\n       state.battery AS battery, state.stage AS stage,\n       state.tick AS observed_tick, $t-state.tick AS age_ticks,\n       $t-state.tick <= $max_peer_age_ticks AS state_fresh\nORDER BY battery ASC, robot_id LIMIT $result_fetch_limit",
+      "requires_tasks": false
+    },
+    {
+      "id": "w16",
+      "name": "nearest_peer_samples",
+      "category": "coordination",
+      "description": "按当前已观察坐标，距离自己最近的同伴是谁？仅比较平面直线距离。",
+      "temporal_scope": "as_of",
+      "cypher": "MATCH (:Run {id:$run_id})\nMATCH (self:Robot {id:$run_id+':robot:'+toString($robot_id),run_id:$run_id})\nCALL {\n  WITH self\n  OPTIONAL MATCH (exact:AgentState {id:self.id+':state:'+toString($t),\n      run_id:$run_id, robot_node_id:self.id, tick:$t})\n  CALL {\n    WITH self, exact\n    WITH self WHERE exact IS NULL\n    OPTIONAL MATCH (previous:AgentState {run_id:$run_id, robot_node_id:self.id})\n    WHERE previous.tick <= $t\n    WITH previous ORDER BY previous.tick DESC, previous.id DESC LIMIT 1\n    RETURN head(collect(previous)) AS fallback\n  }\n  RETURN coalesce(exact,fallback) AS own_state\n}\nMATCH (robot:Robot {run_id:$run_id}) WHERE robot.robot_id <> $robot_id\nCALL {\n  WITH robot\n  OPTIONAL MATCH (exact:AgentState {id:robot.id+':state:'+toString($t),\n      run_id:$run_id, robot_node_id:robot.id, tick:$t})\n  CALL {\n    WITH robot, exact\n    WITH robot WHERE exact IS NULL\n    OPTIONAL MATCH (previous:AgentState {run_id:$run_id, robot_node_id:robot.id})\n    WHERE previous.tick <= $t\n    WITH previous ORDER BY previous.tick DESC, previous.id DESC LIMIT 1\n    RETURN head(collect(previous)) AS fallback\n  }\n  RETURN coalesce(exact,fallback) AS state\n}\nWITH robot,state,own_state\nWHERE own_state.x IS NOT NULL AND own_state.y IS NOT NULL\n  AND state.x IS NOT NULL AND state.y IS NOT NULL\nRETURN robot.robot_id AS robot_id, robot.type AS robot_type,\n       state.tick AS observed_tick, own_state.tick AS self_observed_tick,\n       $t-state.tick <= $max_peer_age_ticks AS state_fresh,\n       $t-own_state.tick <= $max_state_age_ticks AS self_state_fresh,\n       sqrt((state.x-own_state.x)*(state.x-own_state.x)\n           +(state.y-own_state.y)*(state.y-own_state.y)) AS distance_m\nORDER BY distance_m ASC, robot_id LIMIT $result_fetch_limit",
+      "requires_tasks": false
+    },
+    {
+      "id": "w17",
+      "name": "task_assignment_history",
+      "category": "execution",
+      "description": "指定任务在观察窗口内有哪些分配和重新排队事件？",
+      "temporal_scope": "event_window",
+      "cypher": "MATCH (:Run {id:$run_id})\nUNWIND $task_ids AS requested_task_id\nCALL {\n  WITH requested_task_id\n  MATCH (event:RuntimeEvent {run_id:$run_id, task_id:requested_task_id})\n  WHERE $from_tick < event.tick AND event.tick <= $t\n    AND event.type IN ['task_assigned','dataset_task_assigned','task_requeued']\n  WITH event ORDER BY event.tick DESC, event.id DESC LIMIT $event_fetch_limit\n  RETURN collect(properties(event)) AS assignment_events\n}\nRETURN requested_task_id, assignment_events",
+      "requires_tasks": true
+    },
+    {
+      "id": "w18",
+      "name": "robot_task_transitions",
+      "category": "history",
+      "description": "窗口内相邻状态样本的任务字段发生了哪些变化？",
+      "temporal_scope": "event_window",
+      "cypher": "MATCH (:Run {id:$run_id})\nMATCH (robot:Robot {id:$run_id+':robot:'+toString($robot_id), run_id:$run_id})\nCALL {\n  WITH robot\n  MATCH (state:AgentState {run_id:$run_id, robot_node_id:robot.id})\n  WHERE $from_tick < state.tick AND state.tick <= $t\n  WITH state ORDER BY state.tick DESC, state.id DESC LIMIT $state_fetch_limit\n  RETURN collect(state{.tick,.stage,.battery,.x,.y,.task_id,.cargo_id}) AS raw_samples\n}\nWITH size(raw_samples) AS fetched_sample_count,\n     raw_samples[..($state_fetch_limit-1)] AS samples\n\nWITH samples,fetched_sample_count,\n     [i IN CASE WHEN size(samples)>1 THEN range(0,size(samples)-2) ELSE [] END\n      WHERE coalesce(samples[i+1].task_id,'') <> coalesce(samples[i].task_id,'') |\n      {from_tick:samples[i+1].tick, through_tick:samples[i].tick,\n        from_task_id:samples[i+1].task_id, to_task_id:samples[i].task_id}] AS transitions\nRETURN size(samples) AS sample_count, fetched_sample_count,\n       CASE WHEN size(samples)>0 THEN samples[-1].tick ELSE null END AS first_observed_tick,\n       CASE WHEN size(samples)>0 THEN samples[0].tick ELSE null END AS last_observed_tick, transitions",
+      "requires_tasks": false
+    },
+    {
+      "id": "w19",
+      "name": "robot_motion_segments",
+      "category": "progress",
+      "description": "相邻位置样本之间观察到多少直线位移？采样间隔有多大？",
+      "temporal_scope": "event_window",
+      "cypher": "MATCH (:Run {id:$run_id})\nMATCH (robot:Robot {id:$run_id+':robot:'+toString($robot_id), run_id:$run_id})\nCALL {\n  WITH robot\n  MATCH (state:AgentState {run_id:$run_id, robot_node_id:robot.id})\n  WHERE $from_tick < state.tick AND state.tick <= $t\n  WITH state ORDER BY state.tick DESC, state.id DESC LIMIT $state_fetch_limit\n  RETURN collect(state{.tick,.stage,.battery,.x,.y,.task_id,.cargo_id}) AS raw_samples\n}\nWITH size(raw_samples) AS fetched_sample_count,\n     raw_samples[..($state_fetch_limit-1)] AS samples\n\nWITH samples,fetched_sample_count,\n     [i IN CASE WHEN size(samples)>1 THEN range(0,size(samples)-2) ELSE [] END\n      WHERE samples[i].tick > samples[i+1].tick\n        AND samples[i].x IS NOT NULL AND samples[i].y IS NOT NULL\n        AND samples[i+1].x IS NOT NULL AND samples[i+1].y IS NOT NULL |\n      {gap_ticks:samples[i].tick-samples[i+1].tick,\n        distance_m:sqrt((samples[i].x-samples[i+1].x)*(samples[i].x-samples[i+1].x)\n                       +(samples[i].y-samples[i+1].y)*(samples[i].y-samples[i+1].y))}] AS segments\nRETURN size(samples) AS sample_count, fetched_sample_count,\n       CASE WHEN size(samples)>0 THEN samples[-1].tick ELSE null END AS first_observed_tick,\n       CASE WHEN size(samples)>0 THEN samples[0].tick ELSE null END AS last_observed_tick, size(segments) AS valid_segment_count,\n       CASE WHEN size(segments)>0 THEN reduce(total=0.0,s IN segments | total+s.distance_m) ELSE null END AS sampled_path_length_m,\n       CASE WHEN size(segments)>0 THEN reduce(largest=0.0,s IN segments |\n         CASE WHEN s.distance_m>largest THEN s.distance_m ELSE largest END) ELSE null END AS max_segment_distance_m,\n       CASE WHEN size(segments)>0 THEN reduce(largest=0,s IN segments |\n         CASE WHEN s.gap_ticks>largest THEN s.gap_ticks ELSE largest END) ELSE null END AS max_gap_ticks",
+      "requires_tasks": false
+    },
+    {
+      "id": "w20",
+      "name": "robot_energy_changes",
+      "category": "energy",
+      "description": "相邻电量样本中观察到多少累计下降和上升？不直接解释为耗电量或充电量。",
+      "temporal_scope": "event_window",
+      "cypher": "MATCH (:Run {id:$run_id})\nMATCH (robot:Robot {id:$run_id+':robot:'+toString($robot_id), run_id:$run_id})\nCALL {\n  WITH robot\n  MATCH (state:AgentState {run_id:$run_id, robot_node_id:robot.id})\n  WHERE $from_tick < state.tick AND state.tick <= $t\n  WITH state ORDER BY state.tick DESC, state.id DESC LIMIT $state_fetch_limit\n  RETURN collect(state{.tick,.stage,.battery,.x,.y,.task_id,.cargo_id}) AS raw_samples\n}\nWITH size(raw_samples) AS fetched_sample_count,\n     raw_samples[..($state_fetch_limit-1)] AS samples\n\nWITH samples,fetched_sample_count,\n     [i IN CASE WHEN size(samples)>1 THEN range(0,size(samples)-2) ELSE [] END\n      WHERE samples[i].tick > samples[i+1].tick\n        AND 0 <= samples[i].battery AND samples[i].battery <= 100\n        AND 0 <= samples[i+1].battery AND samples[i+1].battery <= 100 |\n      samples[i].battery-samples[i+1].battery] AS deltas\nRETURN size(samples) AS sample_count, fetched_sample_count,\n       CASE WHEN size(samples)>0 THEN samples[-1].tick ELSE null END AS first_observed_tick,\n       CASE WHEN size(samples)>0 THEN samples[0].tick ELSE null END AS last_observed_tick, size(deltas) AS valid_segment_count,\n       CASE WHEN size(deltas)>0 THEN reduce(total=0.0,d IN deltas |\n         total+CASE WHEN d<0 THEN -d ELSE 0 END) ELSE null END AS observed_soc_drop,\n       CASE WHEN size(deltas)>0 THEN reduce(total=0.0,d IN deltas |\n         total+CASE WHEN d>0 THEN d ELSE 0 END) ELSE null END AS observed_soc_gain,\n       size([d IN deltas WHERE d<0]) AS falling_segment_count,\n       size([d IN deltas WHERE d>0]) AS rising_segment_count",
+      "requires_tasks": false
+    },
+    {
+      "id": "w21",
+      "name": "self_event_type_counts",
+      "category": "history",
+      "description": "自己的观察窗口内，各类操作事件分别记录了多少次？",
+      "temporal_scope": "event_window",
+      "cypher": "MATCH (:Run {id:$run_id})\nMATCH (robot:Robot {id:$run_id+':robot:'+toString($robot_id),run_id:$run_id})\nMATCH (event:RuntimeEvent {run_id:$run_id,robot_node_id:robot.id})\nWHERE $from_tick < event.tick AND event.tick <= $t\nRETURN event.type AS event_type, count(event) AS observed_event_count,\n       min(event.tick) AS first_observed_tick, max(event.tick) AS last_observed_tick\nORDER BY observed_event_count DESC, event_type LIMIT $result_fetch_limit",
+      "requires_tasks": false
+    },
+    {
+      "id": "w22",
+      "name": "fleet_event_type_counts",
+      "category": "fleet",
+      "description": "全场观察窗口内，各类事件和涉及的机器人数量如何分布？",
+      "temporal_scope": "event_window",
+      "cypher": "MATCH (:Run {id:$run_id})\nMATCH (event:RuntimeEvent {run_id:$run_id})\nWHERE $from_tick < event.tick AND event.tick <= $t\nRETURN event.type AS event_type, count(event) AS observed_event_count,\n       count(DISTINCT event.robot_node_id) AS observed_robot_count,\n       sum(CASE WHEN event.robot_node_id IS NULL THEN 1 ELSE 0 END) AS events_without_robot_identity,\n       min(event.tick) AS first_observed_tick, max(event.tick) AS last_observed_tick\nORDER BY observed_event_count DESC, event_type LIMIT $result_fetch_limit",
+      "requires_tasks": false
+    },
+    {
+      "id": "w23",
+      "name": "fleet_completion_counts",
+      "category": "feedback",
+      "description": "窗口内各机器人分别出现多少完成事件、涉及多少个已记录任务？",
+      "temporal_scope": "event_window",
+      "cypher": "MATCH (:Run {id:$run_id})\nMATCH (event:RuntimeEvent {run_id:$run_id})\nWHERE $from_tick < event.tick AND event.tick <= $t\n  AND event.type IN ['task_completed','placed','shipped']\nOPTIONAL MATCH (robot:Robot {id:event.robot_node_id,run_id:$run_id})\nRETURN event.robot_node_id AS robot_node_id, coalesce(robot.robot_id,event.robot_id) AS robot_id,\n       count(event) AS completion_event_count, count(DISTINCT event.task_id) AS distinct_observed_task_count,\n       sum(CASE WHEN event.task_id IS NULL THEN 1 ELSE 0 END) AS events_without_task_identity,\n       min(event.tick) AS first_observed_tick, max(event.tick) AS last_observed_tick\nORDER BY completion_event_count DESC, robot_node_id LIMIT $result_fetch_limit",
+      "requires_tasks": false
+    },
+    {
+      "id": "w24",
+      "name": "dispatch_queue_history",
+      "category": "dispatch",
+      "description": "窗口内调度快照记录的候选队列和活动作业数量如何变化？",
+      "temporal_scope": "event_window",
+      "cypher": "MATCH (:Run {id:$run_id})\nMATCH (snapshot:DispatchState {run_id:$run_id})\nWHERE $from_tick < snapshot.tick AND snapshot.tick <= $t\nRETURN snapshot.tick AS observed_tick, snapshot.commit_seq AS commit_seq,\n       snapshot.pending_json AS pending_json, snapshot.active_jobs_json AS active_jobs_json\nORDER BY observed_tick DESC, commit_seq DESC LIMIT $result_fetch_limit",
+      "requires_tasks": false
+    },
+    {
+      "id": "w25",
+      "name": "robot_dispatch_jobs",
+      "category": "dispatch",
+      "description": "最新可用调度快照里，自己的作业记录和全场机器人摘要是什么？",
+      "temporal_scope": "as_of",
+      "cypher": "MATCH (:Run {id:$run_id})\nOPTIONAL MATCH (snapshot:DispatchState {run_id:$run_id})\nWHERE snapshot.tick <= $t\nWITH snapshot ORDER BY snapshot.tick DESC,snapshot.commit_seq DESC LIMIT 1\nRETURN $robot_id AS robot_id, snapshot IS NOT NULL AS has_snapshot,\n       snapshot.tick AS observed_tick, $t-snapshot.tick AS age_ticks,\n       CASE WHEN snapshot IS NOT NULL AND $t-snapshot.tick <= $max_snapshot_age_ticks\n            THEN true ELSE false END AS snapshot_fresh,\n       snapshot.active_jobs_json AS active_jobs_json, snapshot.robots_json AS robots_json",
+      "requires_tasks": false
+    },
+    {
+      "id": "w26",
+      "name": "task_handoff_network",
+      "category": "custody",
+      "description": "指定任务在窗口内发生的交接，分别连接了哪些交出方和接收方？",
+      "temporal_scope": "event_window",
+      "cypher": "MATCH (:Run {id:$run_id})\nUNWIND $task_ids AS requested_task_id\nMATCH (handoff:Handoff {run_id:$run_id,task_id:requested_task_id})\nWHERE $from_tick < handoff.tick AND handoff.tick <= $t\nRETURN requested_task_id, handoff.donor_id AS donor_id, handoff.receiver_id AS receiver_id,\n       handoff.goods_id AS goods_id, count(handoff) AS observed_handoff_count,\n       min(handoff.tick) AS first_observed_tick, max(handoff.tick) AS last_observed_tick\nORDER BY observed_handoff_count DESC,requested_task_id,donor_id,receiver_id LIMIT $result_fetch_limit",
+      "requires_tasks": true
+    },
+    {
+      "id": "w27",
+      "name": "run_stat_history",
+      "category": "readiness",
+      "description": "窗口内发布的全场统计和写入错误、丢帧记录是什么？",
+      "temporal_scope": "event_window",
+      "cypher": "MATCH (:Run {id:$run_id})\nMATCH (stat:RunStat {run_id:$run_id})\nWHERE $from_tick < stat.tick AND stat.tick <= $t\nRETURN stat.tick AS observed_tick,stat.commit_seq AS commit_seq,stat.elapsed AS elapsed,\n       stat.counts_json AS counts_json,stat.metrics_json AS metrics_json,\n       stat.writer_errors AS writer_errors,stat.writer_dropped AS writer_dropped,\n       stat.durable_seq AS durable_seq,stat.mirrored_seq AS mirrored_seq\nORDER BY observed_tick DESC,commit_seq DESC LIMIT $result_fetch_limit",
       "requires_tasks": false
     }
   ]

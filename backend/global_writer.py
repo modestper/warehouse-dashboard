@@ -247,9 +247,6 @@ class GlobalWriter:
         from .warehouse_runtime_graph import RUNTIME_SCHEMA
         for query in RUNTIME_SCHEMA:
             session.run(query).consume()
-        session.run(
-            'CREATE INDEX warehouse_runtime_runstat_run_tick IF NOT EXISTS '
-            'FOR (n:RunStat) ON (n.run_id, n.tick)').consume()
         self._schema_ready = True
 
     def write(self, record: dict[str, Any]) -> None:

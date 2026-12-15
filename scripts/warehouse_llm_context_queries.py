@@ -88,7 +88,7 @@ def parse_args(argv=None):
     parser.add_argument('--password', default=connection.password, help='也可用 NEO4J_PASSWORD；终端缺省时交互输入')
     parser.add_argument('--database', default=connection.database)
     parser.add_argument('--run-id', default=os.environ.get('KG_RUN_ID'))
-    parser.add_argument('--queries', default='core', help='查询包/名称/类别/编号/范围，例如 task_decision、w2、w0-w13')
+    parser.add_argument('--queries', default='core', help='查询包/名称/类别/编号/范围，例如 task_decision、w2、w0-w27')
     parser.add_argument('--list-queries', action='store_true')
     parser.add_argument('--robot-id', action='append', type=nonnegative, default=[])
     parser.add_argument('--robot-ids', help='逗号或范围，例如 1,2,5-10')

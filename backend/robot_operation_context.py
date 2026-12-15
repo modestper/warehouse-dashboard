@@ -35,6 +35,28 @@ PACKS = {
     'memory_review': ('w0', 'w9', 'w11'),
     'local_awareness': ('w0', 'w4', 'w12', 'w13'),
     'data_readiness': ('w0', 'w8'),
+    'fleet_overview': ('w0', 'w14', 'w15', 'w16'),
+    'robot_activity': ('w0', 'w18', 'w19', 'w20', 'w21'),
+    'fleet_activity': ('w0', 'w22', 'w23'),
+    'dispatch_history': ('w0', 'w24', 'w25', 'w27'),
+    'task_history': ('w0', 'w17', 'w26'),
+}
+
+EXTENDED_SCOPES = {
+    'w14': 'latest_robot_samples_not_complete_live_fleet_state',
+    'w15': 'sampled_battery_ranking_not_energy_feasibility',
+    'w16': 'euclidean_sample_distance_not_traversable_route',
+    'w17': 'bounded_assignment_events_not_full_assignment_history',
+    'w18': 'bounded_task_field_changes_not_complete_dispatch_history',
+    'w19': 'sampled_straight_segments_not_actual_travel_distance',
+    'w20': 'sampled_soc_changes_include_corrections_not_energy_consumption',
+    'w21': 'recorded_self_events_only_not_complete_operation_counts',
+    'w22': 'recorded_fleet_events_only_not_complete_operation_counts',
+    'w23': 'completion_events_and_task_ids_not_verified_completed_work',
+    'w24': 'recorded_bounded_queue_snapshots_not_total_backlog',
+    'w25': 'historical_dispatch_snapshot_not_current_job_authorization',
+    'w26': 'observed_handoff_records_not_current_cargo_ownership',
+    'w27': 'published_run_statistics_not_independent_writer_audit',
 }
 
 
@@ -297,6 +319,8 @@ def _resolve_geometry(row, basis, quality):
 def normalize_rows(query, rows, params, basis=None, pool=None):
     """Preserve absent facts; add bounded, explicitly observational summaries."""
     quality = dict(missing_fields=[], warnings=[], truncated={})
+    if query.id in EXTENDED_SCOPES:
+        quality['scope'] = EXTENDED_SCOPES[query.id]
     basis = basis or {}
     if not rows:
         quality['missing_fields'].append('result_not_observed')
@@ -383,12 +407,12 @@ def normalize_rows(query, rows, params, basis=None, pool=None):
         if not states:
             quality['missing_fields'].append('history_states_not_observed')
     else:
-        _normalize_insight(query.id, rows, params, quality)
+        _normalize_insight(query.id, rows, params, quality, basis)
     quality['missing_fields'] = sorted(set(quality['missing_fields']))
     return quality
 
 
-def _normalize_insight(qid, rows, params, quality):
+def _normalize_insight(qid, rows, params, quality, basis=None):
     if 'result_fetch_limit' in params:
         limit = params['result_fetch_limit']
         quality['truncated']['rows'] = len(rows) >= limit
@@ -476,6 +500,103 @@ def _normalize_insight(qid, rows, params, quality):
         quality['port_trends'] = {port: dict(observations=len(counts), oldest_count=counts[0], newest_count=counts[-1],
             observed_delta=counts[-1] - counts[0] if len(counts) > 1 else None) for port, counts in observations.items()}
         quality['scope'] = 'returned_dispatch_samples_only_missing_port_keys_remain_unknown'
+    elif qid in EXTENDED_SCOPES:
+        _normalize_extended_rows(qid, rows, params, quality, basis or {})
+
+
+def _normalize_extended_rows(qid, rows, params, quality, basis):
+    if qid == 'w14':
+        expected = (basis.get('step') or {}).get('expected_robot_count')
+        counts = [row.get('robot_count') for row in rows]
+        if all(type(value) is int for value in counts) and type(expected) is int and sum(counts) != expected:
+            quality['warnings'].append('fleet_count_differs_from_step')
+        for row in rows:
+            if any(type(row.get(key)) is not int for key in ('robot_count', 'sampled_count', 'fresh_count')):
+                quality['missing_fields'].append('fleet_sample_counts')
+            elif row['fresh_count'] < row['robot_count']:
+                quality['warnings'].append('fleet_contains_missing_or_stale_samples')
+    elif qid == 'w15':
+        for row in rows:
+            if not finite(row.get('battery')) or not 0 <= row['battery'] <= 100:
+                quality['missing_fields'].append('peer_battery:' + str(row.get('robot_id')))
+            if not row.get('state_fresh'):
+                quality['warnings'].append('battery_ranking_contains_stale_samples')
+    elif qid == 'w16':
+        for row in rows:
+            if not row.get('state_fresh') or not row.get('self_state_fresh'):
+                quality['warnings'].append('distance_uses_stale_coordinate_samples')
+            if not finite(row.get('distance_m')) or row['distance_m'] < 0:
+                quality['missing_fields'].append('peer_distance:' + str(row.get('robot_id')))
+    elif qid == 'w17':
+        for row in rows:
+            events = _trim(row, 'assignment_events', params['event_fetch_limit'], quality)
+            row['returned_assignment_event_count'] = len(events)
+            if not events:
+                quality['warnings'].append('assignment_events_not_observed_in_window')
+    elif qid in {'w18', 'w19', 'w20'}:
+        for row in rows:
+            count, fetched = row.get('sample_count'), row.get('fetched_sample_count')
+            truncated = type(fetched) is int and fetched >= params['state_fetch_limit']
+            quality['truncated']['state_samples'] = quality['truncated'].get('state_samples', False) or truncated
+            row['samples_truncated'] = truncated
+            if type(count) is not int or count < 2:
+                quality['warnings'].append('insufficient_state_samples_for_transitions')
+            if qid == 'w18':
+                transitions = row.get('transitions')
+                if not isinstance(transitions, list):
+                    quality['missing_fields'].append('task_field_transitions')
+                else:
+                    row['observed_task_field_change_count'] = len(transitions)
+                    if any(type(item.get('from_tick')) is not int or type(item.get('through_tick')) is not int
+                           or item['through_tick'] <= item['from_tick'] for item in transitions):
+                        quality['warnings'].append('task_field_change_order_ambiguous')
+            elif type(count) is int and row.get('valid_segment_count', 0) < max(0, count - 1):
+                quality['warnings'].append('missing_coordinates_or_soc_or_positive_tick_gaps')
+    elif qid in {'w21', 'w22'}:
+        if any(row.get('event_type') is None for row in rows):
+            quality['warnings'].append('event_type_not_recorded')
+    elif qid == 'w23':
+        if any(row.get('events_without_task_identity', 0) for row in rows):
+            quality['warnings'].append('completion_events_without_task_identity')
+        if any(row.get('robot_node_id') is None for row in rows):
+            quality['warnings'].append('completion_robot_identity_not_recorded')
+    elif qid == 'w24':
+        for row in rows:
+            pending = _json(row.get('pending_json'), list, quality, 'pending_json')
+            active = _json(row.get('active_jobs_json'), list, quality, 'active_jobs_json')
+            row['observed_pending_count'] = len(pending) if pending is not None else None
+            row['observed_active_job_count'] = len(active) if active is not None else None
+            quality['truncated']['pending_possible'] = quality['truncated'].get('pending_possible', False) or len(pending or []) >= 200
+        valid = [row for row in rows if type(row.get('observed_tick')) is int
+                 and type(row.get('commit_seq')) is int and row['observed_pending_count'] is not None]
+        ordered = sorted(valid, key=lambda row: (row['observed_tick'], row['commit_seq']))
+        quality['observed_pending_delta'] = (ordered[-1]['observed_pending_count'] - ordered[0]['observed_pending_count']
+            if len(ordered) > 1 and (ordered[-1]['observed_tick'], ordered[-1]['commit_seq']) !=
+            (ordered[0]['observed_tick'], ordered[0]['commit_seq']) else None)
+    elif qid == 'w25':
+        row = rows[0]
+        if not row.get('has_snapshot'):
+            quality['missing_fields'].append('dispatch_snapshot')
+        if not row.get('snapshot_fresh'):
+            quality['warnings'].append('dispatch_snapshot_not_fresh')
+        jobs = _json(row.get('active_jobs_json'), list, quality, 'active_jobs_json')
+        robots = _json(row.get('robots_json'), dict, quality, 'robots_json')
+        row['matching_jobs'] = [job for job in jobs or [] if isinstance(job, dict)
+            and type(job.get('robot_id')) is int and job['robot_id'] == params['robot_id']]
+        row['jobs_without_usable_robot_identity'] = sum(not isinstance(job, dict) or type(job.get('robot_id')) is not int
+                                                      for job in jobs or [])
+        if row['jobs_without_usable_robot_identity']:
+            quality['warnings'].append('dispatch_job_robot_identity_missing_or_invalid')
+        row['fleet_robot_summary'] = robots
+        if type((robots or {}).get('count')) is not int:
+            quality['missing_fields'].append('fleet_robot_count_in_dispatch_snapshot')
+    elif qid == 'w26':
+        if any(row.get('donor_id') is None or row.get('receiver_id') is None for row in rows):
+            quality['warnings'].append('handoff_participant_identity_not_recorded')
+    elif qid == 'w27':
+        for row in rows:
+            for key in ('counts', 'metrics'):
+                row[key] = _json(row.get(key + '_json'), dict, quality, key + '_json')
 
 
 def _anchor_usable(row):

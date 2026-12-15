@@ -261,7 +261,7 @@ class RaySchedulerTests(unittest.TestCase):
         plan = json.loads(stream.getvalue())
         self.assertEqual(plan['planned_contexts'], 500)
         self.assertEqual(plan['max_workers'], 100)
-        self.assertEqual(len(plan['queries']), 14)
+        self.assertEqual(len(plan['queries']), 28)
         self.assertNotIn('TEST_PRIVATE_VALUE', stream.getvalue())
 
 

@@ -55,6 +55,35 @@ def snapshot():
 
 
 class RuntimeGraphWriterTests(unittest.TestCase):
+    def test_default_bootstrap_omits_legacy_indexes_until_c_context_is_enabled(self):
+        from backend.global_writer import GlobalWriter
+        driver = FakeDriver()
+        writer = Neo4jRuntimeGraphWriter(uri='bolt://test', user='neo4j', password=None, driver=driver)
+        writer.ensure_schema()
+        queries = [query for query, _ in driver.session_instance.calls]
+        self.assertEqual(sum(query.startswith('CREATE INDEX') for query in queries), 9)
+        self.assertEqual(sum(query.startswith('CREATE CONSTRAINT') for query in queries), 12)
+        self.assertTrue(any('ON (n.run_id, n.task_id, n.tick)' in query and 'RuntimeEvent' in query for query in queries))
+        self.assertTrue(any('ON (n.run_id, n.tick)' in query and 'DispatchState' in query for query in queries))
+        self.assertFalse(any('query_c_state_robot_tick' in query or 'query_c_event_robot_tick' in query for query in queries))
+        self.assertFalse(any('DROP ' in query for query in queries))
+
+        # The global owner uses the same reduced policy and does not issue a
+        # second CREATE for its RunStat index or recreate discarded indexes.
+        global_writer = object.__new__(GlobalWriter)
+        global_writer._schema_ready = False
+        global_session = FakeSession()
+        global_writer._ensure_schema(global_session)
+        global_writer._ensure_schema(global_session)
+        self.assertEqual([query for query, _ in global_session.calls], queries)
+
+        writer.ensure_context_schema()
+        added = [query for query, _ in driver.session_instance.calls[len(queries):]]
+        self.assertTrue(any('query_c_state_robot_tick' in query for query in added))
+        self.assertTrue(any('query_c_event_robot_tick' in query for query in added))
+        self.assertFalse(any('query_c_robot_run_id' in query for query in added))
+        self.assertIn('CALL db.awaitIndexes(60)', added)
+
     def test_disabling_agent_history_keeps_current_state_and_business_events(self):
         driver=FakeDriver()
         writer=Neo4jRuntimeGraphWriter(uri='bolt://test',user='neo4j',password=None,

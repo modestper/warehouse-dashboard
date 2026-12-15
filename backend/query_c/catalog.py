@@ -6,11 +6,12 @@ from ..warehouse_graph_query import (Neo4jWarehouseGraph, ROBOT_CONTEXT_ANCHOR a
                                      ROBOT_CONTEXT_QUERIES as QUERIES,
                                      RobotContextUnavailable as ContextUnavailable)
 
-# 唯一约束与已有写者一致；复合索引支持运行隔离和时间范围。
+# The runtime schema owns common indexes. Only explicit C-context bootstrap
+# adds these two numeric robot-id paths for historical/prototype records.
+# Robot is a small identity table; do not index each enumeration/sort pattern.
 SCHEMA = (
     "CREATE CONSTRAINT query_c_run_id IF NOT EXISTS FOR (n:Run) REQUIRE n.id IS UNIQUE",
     "CREATE INDEX query_c_step_run_tick IF NOT EXISTS FOR (n:Step) ON (n.run_id, n.tick)",
-    "CREATE INDEX query_c_robot_run_id IF NOT EXISTS FOR (n:Robot) ON (n.run_id, n.robot_id)",
     "CREATE INDEX query_c_state_robot_tick IF NOT EXISTS FOR (n:AgentState) ON (n.run_id, n.robot_id, n.tick)",
     "CREATE INDEX query_c_event_robot_tick IF NOT EXISTS FOR (n:RuntimeEvent) ON (n.run_id, n.robot_id, n.tick)",
     "CREATE INDEX query_c_event_node_tick IF NOT EXISTS FOR (n:RuntimeEvent) ON (n.run_id, n.robot_node_id, n.tick)",

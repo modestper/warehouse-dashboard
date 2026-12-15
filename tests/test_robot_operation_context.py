@@ -119,7 +119,7 @@ class ContextTests(unittest.TestCase):
         self.assertEqual([q.id for q in queries], ['w0', 'w2'])
         self.assertEqual(len(select_queries('w5-w0')[0]), 6)
         with self.assertRaises(ValueError):
-            select_queries('w0-w14')
+            select_queries('w0-w28')
         with self.assertRaises(ValueError):
             select_queries('w0-w1000000000')
 
@@ -248,7 +248,7 @@ class ContextTests(unittest.TestCase):
         context, records = execute_context(tx, ContextOptions('run-a', selection='all', explain=True))
         self.assertEqual(context['mode'], 'explain')
         self.assertTrue(all(query.startswith('EXPLAIN ') for query, _ in tx.calls))
-        self.assertEqual(len(records), 14)
+        self.assertEqual(len(records), 28)
 
     def test_read_context_uses_session_run_and_per_query_timeout(self):
         driver = FakeDriver([[basis_row()], [dict(states=[], events=[])]])
@@ -317,8 +317,8 @@ class ContextTests(unittest.TestCase):
 
 class InsightTests(unittest.TestCase):
     def test_new_task_queries_declare_and_resolve_dependencies(self):
-        self.assertEqual(len(QUERIES), 14)
-        self.assertEqual({q.id for q in QUERIES.values() if q.requires_tasks}, {'w2', 'w3', 'w6', 'w7'})
+        self.assertEqual(len(QUERIES), 28)
+        self.assertEqual({q.id for q in QUERIES.values() if q.requires_tasks}, {'w2', 'w3', 'w6', 'w7', 'w17', 'w26'})
         queries, automatic = select_queries('cargo_history')
         self.assertEqual([q.id for q in queries], ['w0', 'w1', 'w7'])
         self.assertEqual(automatic, {'w0', 'w1'})
@@ -423,7 +423,7 @@ class CliTests(unittest.TestCase):
         with patch('sys.stdout', stream):
             self.assertEqual(main(['--run-id', 'r', '--queries', 'all', '--dry-run', '--password', 'PRIVATE_TEST_VALUE']), 0)
         self.assertNotIn('PRIVATE_TEST_VALUE', stream.getvalue())
-        self.assertEqual(len(json.loads(stream.getvalue())['queries']), 14)
+        self.assertEqual(len(json.loads(stream.getvalue())['queries']), 28)
 
     def test_parallel_results_and_metrics_are_written_and_output_is_not_overwritten(self):
         with tempfile.TemporaryDirectory() as folder:

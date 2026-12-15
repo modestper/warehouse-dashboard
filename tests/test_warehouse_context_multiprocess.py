@@ -114,7 +114,7 @@ class ProcessRunnerUnitTests(unittest.TestCase):
         self.assertEqual(plan['effective_process_limit'], 100)
         self.assertEqual(plan['planned_contexts'], 500)
         self.assertEqual(plan['connection_pool_size_per_process'], 1)
-        self.assertEqual(len(plan['queries']), 14)
+        self.assertEqual(len(plan['queries']), 28)
         self.assertNotIn('TEST_PRIVATE_VALUE', stream.getvalue())
 
     def test_invalid_scope_override_is_rejected_before_starting_pool(self):

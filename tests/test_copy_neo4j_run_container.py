@@ -101,6 +101,9 @@ class ContainerDatabaseTests(unittest.TestCase):
         creation = [e['args'] for e in events if e['kind'] == 'docker' and e['args'][0] == 'run']
         self.assertEqual(len(creation), 1)
         self.assertIn(f"NEO4J_initial_dbms_default__database={expected}", creation[0])
+        self.assertNotIn('--cpus', creation[0])
+        self.assertNotIn('--memory', creation[0])
+        self.assertFalse(any(value.startswith('NEO4J_server_memory_') for value in creation[0]))
         sessions = [e for e in events if e['kind'] == 'session']
         self.assertEqual([(e['uri'], e['database']) for e in sessions], [
             ('bolt://127.0.0.1:47687', 'neo4j'),

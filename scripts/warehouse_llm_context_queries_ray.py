@@ -8,7 +8,6 @@ from pathlib import Path
 import sys
 import tempfile
 import time
-import uuid
 from datetime import datetime
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -315,7 +314,7 @@ def run_benchmark(options, ids, args, *, driver_factory=None, ray_module=None):
     connection = ProcessConnection(args.uri, args.user, args.password, args.database,
                                    args.transaction_timeout, args.max_connection_pool_size)
     output = args.output_dir or Path('data/warehouse_context_queries_ray') / (
-        datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8])
+        datetime.now().strftime('%Y%m%d-%H%M%S'))
     output.mkdir(parents=True, exist_ok=False)
     ray_temp_dir = tempfile.mkdtemp(prefix='whq-ray-', dir='/tmp')
     actors, worker_info, context_stats, records = [], [], [], []

@@ -125,8 +125,9 @@ class System:
                             continue
                 except (FileNotFoundError, ProcessLookupError):
                     continue
-            if Path("/run/netns").exists():
-                found.update(p.stat().st_ino for p in Path("/run/netns").iterdir())
+            for directory in (Path("/run/netns"), Path("/run/docker/netns")):
+                if directory.exists():
+                    found.update(p.stat().st_ino for p in directory.iterdir())
         except OSError as exc:
             raise LimitError(f"无法排除旧 netns 仍被持有，拒绝遗忘旧规则：{exc}") from exc
         return found
@@ -242,7 +243,7 @@ class Store:
             return {"version": VERSION, "container_id": self.container_id, "history": []}
         except (ValueError, OSError) as exc:
             raise LimitError(f"状态文件不可读取或已损坏：{exc}") from exc
-        if state.get("version") != VERSION or state.get("container_id") != self.container_id:
+        if not isinstance(state, dict) or state.get("version") != VERSION or state.get("container_id") != self.container_id:
             raise LimitError("状态版本或容器不匹配")
         for component in ("network", "disk"):
             if component in state and state[component].get("binding", {}).get("generation", {}).get("id") != self.container_id:
@@ -329,13 +330,13 @@ class Discovery:
             raise LimitError("/data 内存在嵌套挂载，无法确认完整的数据存储范围")
         return data[0]
 
-    def storage_key(self, mount):
+    def storage_key(self, mount, require_local=False):
         source = self.sys.realpath(mount["Source"])
         rows = self.sys.run(["findmnt", "-J", "-T", source, "-o", "TARGET,FSROOT,MAJ:MIN,FSTYPE"], json_output=True).get("filesystems", [])
         if len(rows) != 1 or not rows[0].get("fsroot") or not rows[0].get("maj:min"):
             raise LimitError("findmnt 无法确定数据目录的真实文件系统根，不能排除 bind 别名")
         fs = rows[0]
-        if fs.get("fstype") not in ("ext4", "xfs"):
+        if require_local and fs.get("fstype") not in ("ext4", "xfs"):
             raise LimitError("数据挂载不是本地 ext4/xfs，无法排除远程/多设备存储别名；拒绝确认存储隔离")
         rel = os.path.relpath(source, fs["target"])
         if rel == ".." or rel.startswith("../"):
@@ -354,8 +355,8 @@ class Discovery:
                     (a["inode"] == b["inode"] or related(a["root"], b["root"]))))
 
     def independent_storage(self, target, source):
-        target_data = self.storage_key(self.data_mount(target))
-        source_data = self.storage_key(self.data_mount(source))
+        target_data = self.storage_key(self.data_mount(target), require_local=True)
+        source_data = self.storage_key(self.data_mount(source), require_local=True)
         # Also reject aliases to source data mounted as /logs (or vice versa).
         for info, protected in ((target, source_data), (source, target_data)):
             for mount in info.get("Mounts", []):
@@ -555,7 +556,10 @@ class Limiter:
         # Asking tc about a nonexistent parent fails on some iproute2 versions.
         filters = []
         if any(x.get("handle") == root for x in qdiscs):
-            for parent in (root, root + "1", root + "2", HANDLES[side][1]):
+            parents = [root, root + "1", root + "2"]
+            if any(x.get("handle") == HANDLES[side][1] for x in qdiscs):
+                parents.append(HANDLES[side][1])
+            for parent in parents:
                 rows = self.sys.run(prefix + ["-j", "-s", "filter", "show", "dev", binding["dev"], "parent", parent], json_output=True)
                 filters.append({"parent": parent, "rules": rows})
         return {"qdiscs": qdiscs, "filters": filters}
@@ -667,6 +671,7 @@ class Limiter:
                 "path_confirmed": True, "client": list(sock.getsockname()), "backend": [list(local), list(peer)],
                 "bolt_negotiation_reply_hex": reply.hex(),
                 "bolt_negotiation_roundtrip_ms": round(elapsed, 3),
+                "throughput_verified": False,
                 "note": "仅协商，不认证、不执行查询；该耗时不是纯链路 RTT 或吞吐测试",
             }
             if owned:
@@ -731,6 +736,7 @@ class Limiter:
             "per_direction_delay_ms": config["extra_rtt_ms"] / 2,
             "commands": commands, "dry_run": dry_run,
             "path_confirmed": False, "rules_configured": False,
+            "traffic_verified": False, "throughput_verified": False,
         }
         if dry_run:
             plan["requires"] = "实际应用前自动进行 TCP/Bolt 路径探针；此预览未发探针或修改规则"
@@ -793,6 +799,7 @@ class Limiter:
         plan.update({"path_confirmed": True, "path_evidence": evidence, "rules_configured": True})
         try:
             plan["traffic_check"] = self.probe(base, network, managed)
+            plan["traffic_verified"] = plan["traffic_check"].get("traffic_hit_both_queues", False)
         except (LimitError, OSError) as exc:
             plan["traffic_check"] = {"verified": False, "reason": str(exc)}
         return plan

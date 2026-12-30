@@ -12,12 +12,17 @@ from unittest.mock import patch
 
 from scripts import neo4j_resource_limits as limits
 
+TARGET = "warehouse-test-limits"
+TARGET_ID = "a" * 64
+SOURCE_ID = "b" * 64
+DATA_SOURCE = "/srv/neo4j-test/data"
+
 
 class MemoryStore:
-    path = Path("/fake/embodied_neo4j.json")
+    path = Path("/fake/test.json")
 
     def __init__(self):
-        self.state = {"version": limits.VERSION, "container": limits.TARGET}
+        self.state = {"version": limits.VERSION, "container_id": TARGET_ID}
         self.saves = []
         self.locks = 0
 
@@ -40,12 +45,12 @@ class FakeSystem:
     def __init__(self):
         self.calls = []
         self.mutations = []
-        self.group = "/sys/fs/cgroup/system.slice/docker-test.scope"
+        self.group = "/sys/fs/cgroup/system.slice/docker-" + TARGET_ID + ".scope"
         self.disk_node = "/sys/devices/pci/block/sda"
         self.info = {
-            "Id": "container-id", "Name": "/embodied_neo4j",
+            "Id": TARGET_ID, "Name": "/" + TARGET,
             "State": {"Running": True, "Pid": 3456, "StartedAt": "2026-12-09T00:00:00Z"},
-            "Mounts": [{"Type": "bind", "Source": limits.DATA_SOURCE, "Destination": "/data"}],
+            "Mounts": [{"Type": "bind", "Source": DATA_SOURCE, "Destination": "/data"}],
             "HostConfig": {"NetworkMode": "bridge", "Memory": 8 * 2**30, "CpuQuota": 200000,
                            "NanoCpus": 0, "CpuPeriod": 100000, "CpusetCpus": "2-5"},
             "NetworkSettings": {
@@ -53,6 +58,10 @@ class FakeSystem:
                 "Networks": {"bridge": {"IPAddress": "172.17.0.9"}},
             },
         }
+        self.source = copy.deepcopy(self.info)
+        self.source.update(Id=SOURCE_ID, Name="/" + limits.SOURCE)
+        self.source["State"].update(Running=False, Pid=0)
+        self.source["Mounts"][0]["Source"] = "/srv/neo4j-source/data"
         self.peers = []
         self.fs_type = "ext4"
         self.slaves = []
@@ -75,8 +84,8 @@ class FakeSystem:
         self.calls.append(argv)
         if argv[:2] == ["docker", "inspect"]:
             names = argv[4:]
-            rows = [self.info if name == limits.TARGET or name == self.info["Id"] else
-                    next(x for x in self.peers if x["Id"] == name) for name in names]
+            rows = [self.info if name == TARGET or name == self.info["Id"] else
+                    self.source if name in (limits.SOURCE, SOURCE_ID) else next(x for x in self.peers if x["Id"] == name) for name in names]
             return "\n".join(json.dumps(x) for x in rows)
         if argv[:3] == ["docker", "ps", "-q"]:
             return "\n".join([self.info["Id"]] + [x["Id"] for x in self.peers])
@@ -102,6 +111,8 @@ class FakeSystem:
                      "addr_info": [{"family": "inet", "local": "172.17.0.9" if inside else "172.17.0.1"},
                                    {"family": "inet", "local": "127.0.0.1"}]}]
         if argv[0] == "findmnt":
+            if "TARGET,FSROOT,MAJ:MIN,FSTYPE" in argv:
+                return {"filesystems": [{"target": "/", "fsroot": "/", "fstype": "ext4", "maj:min": "8:1"}]}
             return {"filesystems": [{"target": "/data", "source": "/dev/sda1",
                                       "fstype": self.fs_type, "maj:min": "8:1"}]}
         if cmd[0] == "ss":
@@ -114,6 +125,8 @@ class FakeSystem:
                 if "filter" in cmd:
                     if not any(x["handle"] == limits.HANDLES[side][0] for x in self.qdiscs[side]):
                         raise AssertionError("tc must not query a nonexistent root parent")
+                    if cmd[-1] == limits.HANDLES[side][1] and not any(x['handle'] == cmd[-1] for x in self.qdiscs[side]):
+                        raise AssertionError('tc must not query a nonexistent netem parent')
                     return copy.deepcopy(self.filters[side])
             self.mutations.append(argv)
             root, leaf = limits.HANDLES[side]
@@ -167,6 +180,8 @@ class FakeSystem:
             self.ios[device][key] = val
 
     def inode(self, path):
+        if path.startswith("/srv/"):
+            return 700 if "source" in path else 701
         if path == "/proc/self/ns/net":
             return 10
         if path.endswith("/ns/net"):
@@ -178,6 +193,9 @@ class FakeSystem:
     def exists(self, path):
         return path in (self.disk_node + "/sda1/dev", self.disk_node + "/sda1/partition",
                         self.disk_node + "/dev", self.group, self.group + "/io.max")
+
+    def network_namespace_inodes(self):
+        return []
 
     def realpath(self, path):
         return self.disk_node + "/sda1" if path == "/sys/dev/block/8:1" else path
@@ -198,7 +216,7 @@ class ResourceLimitsTest(unittest.TestCase):
     def setUp(self):
         self.sys = FakeSystem()
         self.store = MemoryStore()
-        self.limiter = limits.Limiter(self.sys, self.store)
+        self.limiter = limits.Limiter(self.sys, self.store, TARGET)
         self.base = self.limiter.discover.base()
         self.state = self.store.load()
         self.probe = patch.object(self.limiter, "probe", return_value={"path_confirmed": True}).start()
@@ -219,11 +237,11 @@ class ResourceLimitsTest(unittest.TestCase):
         self.assertEqual(self.sys.mutations, [])
 
     def test_wrong_port_and_shared_namespace_fail_before_mutation(self):
-        self.sys.info["NetworkSettings"]["Ports"]["7687/tcp"][0]["HostPort"] = "9999"
+        self.sys.info["NetworkSettings"]["Ports"]["7687/tcp"] = []
         self.base = self.limiter.discover.base()
         with self.assertRaisesRegex(limits.LimitError, "映射"):
             self.apply_network()
-        self.sys.info["NetworkSettings"]["Ports"]["7687/tcp"][0]["HostPort"] = "56687"
+        self.sys.info["NetworkSettings"]["Ports"]["7687/tcp"] = [{"HostIp": "127.0.0.1", "HostPort": "56687"}]
         self.base = self.limiter.discover.base()
         peer = copy.deepcopy(self.sys.info)
         peer["Id"] = "peer-id"
@@ -261,7 +279,7 @@ class ResourceLimitsTest(unittest.TestCase):
 
     def test_runtime_bandwidth_update_retains_delay_and_explicit_zero_disables_rate(self):
         self.apply_network()
-        args = limits.build_parser().parse_args(["network", "set", "--mbps", "50"])
+        args = limits.build_parser().parse_args(["--container", TARGET, "network", "set", "--mbps", "50"])
         updated = limits.merge_network(self.state["network"]["config"], args)
         self.limiter.network_set(self.state, self.base, updated)
         self.assertEqual(updated, profile(50, 50, 20))
@@ -280,7 +298,7 @@ class ResourceLimitsTest(unittest.TestCase):
 
     def test_asymmetric_rates_and_delay_only(self):
         args = limits.build_parser().parse_args(
-            ["network", "set", "--request-mbps", "12.5", "--response-mbps", "50"])
+            ["--container", TARGET, "network", "set", "--request-mbps", "12.5", "--response-mbps", "50"])
         self.assertEqual(limits.merge_network(None, args), profile(12.5, 50, 0))
         self.apply_network(profile(0, 0, 20))
         self.assertEqual(self.sys.qdiscs["response"][-1]["options"]["rate"], "0bit")
@@ -415,7 +433,7 @@ class ResourceLimitsTest(unittest.TestCase):
         self.limiter.disk_set(self.state, second_base, {"rbps": 1000}, reapply=True)
         self.assertEqual(self.state["disk"]["binding"]["generation"]["started_at"], "second-start")
         self.sys.info["State"]["StartedAt"] = "third-start"
-        self.sys.group = "/sys/fs/cgroup/system.slice/docker-new.scope"
+        self.sys.group = "/sys/fs/cgroup/new.slice/docker-" + TARGET_ID + ".scope"
         self.sys.cg_inode = 501
         self.sys.ios["8:0"] = dict.fromkeys(limits.IO_KEYS, "max")
         third_base = self.limiter.discover.base()
@@ -466,8 +484,8 @@ class ResourceLimitsTest(unittest.TestCase):
 
     def test_cli_defaults_to_readonly_status_and_dry_run_never_locks(self):
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(limits.main([], system=self.sys, store=self.store, limiter=self.limiter), 0)
-            self.assertEqual(limits.main(["--dry-run", "network", "set", "--mbps", "50"],
+            self.assertEqual(limits.main(["--container", TARGET], system=self.sys, store=self.store, limiter=self.limiter), 0)
+            self.assertEqual(limits.main(["--container", TARGET, "--dry-run", "network", "set", "--mbps", "50"],
                                          system=self.sys, store=self.store, limiter=self.limiter), 0)
         self.assertEqual(self.store.locks, 0)
         self.assertEqual(self.sys.mutations, [])
@@ -475,7 +493,7 @@ class ResourceLimitsTest(unittest.TestCase):
     def test_dry_run_cannot_accidentally_send_an_active_probe(self):
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit) as caught:
-                limits.main(["--dry-run", "probe"], system=self.sys, store=self.store, limiter=self.limiter)
+                limits.main(["--container", TARGET, "--dry-run", "probe"], system=self.sys, store=self.store, limiter=self.limiter)
         self.assertEqual(caught.exception.code, 2)
         self.assertFalse(self.probe.called)
 
@@ -502,7 +520,7 @@ class UnitsAndProbeTest(unittest.TestCase):
 
     def test_bolt_probe_proves_backend_connection_and_observes_queue_counters(self):
         system = FakeSystem()
-        limiter = limits.Limiter(system, MemoryStore())
+        limiter = limits.Limiter(system, MemoryStore(), TARGET)
         base = limiter.discover.base()
         network = limiter.discover.network(base)
         pair = (("172.17.0.9", 7687), ("172.17.0.1", 54321))
@@ -543,7 +561,7 @@ class UnitsAndProbeTest(unittest.TestCase):
 
     def test_simultaneous_new_backend_connections_are_ambiguous(self):
         system = FakeSystem()
-        limiter = limits.Limiter(system, MemoryStore())
+        limiter = limits.Limiter(system, MemoryStore(), TARGET)
         base = limiter.discover.base()
         network = limiter.discover.network(base)
         pairs = {(("172.17.0.9", 7687), ("172.17.0.1", port)) for port in (1234, 5678)}
@@ -556,11 +574,11 @@ class UnitsAndProbeTest(unittest.TestCase):
     def test_store_status_does_not_create_files_and_rejects_unknown_permissions(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp) / "new"
-            store = limits.Store(directory)
-            self.assertEqual(store.load()["container"], limits.TARGET)
+            store = limits.Store(directory, TARGET_ID)
+            self.assertEqual(store.load()["container_id"], TARGET_ID)
             self.assertFalse(directory.exists())
             with store.lock():
-                store.save({"version": limits.VERSION, "container": limits.TARGET})
+                store.save({"version": limits.VERSION, "container_id": TARGET_ID})
             self.assertEqual(store.path.stat().st_mode & 0o777, 0o600)
             self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
             store.path.chmod(0o644)
@@ -568,5 +586,212 @@ class UnitsAndProbeTest(unittest.TestCase):
                 store.load()
 
 
-if __name__ == "__main__":
+class WarehouseSafetyTest(unittest.TestCase):
+    setUp = ResourceLimitsTest.setUp
+    apply_network = ResourceLimitsTest.apply_network
+
+    def test_container_is_required_and_source_name_rejected_without_inspection(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            limits.build_parser().parse_args(['status'])
+        system = FakeSystem()
+        with self.assertRaisesRegex(limits.LimitError, '源容器'):
+            limits.Discovery(system, limits.SOURCE).base()
+        self.assertEqual(system.calls, [])
+
+    def test_source_id_alias_is_rejected(self):
+        with self.assertRaisesRegex(limits.LimitError, '源容器'):
+            limits.Discovery(self.sys, SOURCE_ID).base()
+        self.assertEqual(self.sys.mutations, [])
+
+    def test_shared_bind_and_parent_directories_rejected_for_both_components(self):
+        for target in ('/srv/neo4j-source/data', '/srv/neo4j-source/data/test', '/srv/neo4j-source'):
+            with self.subTest(target=target):
+                self.sys.info['Mounts'][0]['Source'] = target
+                with self.assertRaisesRegex(limits.LimitError, '共享/重叠'):
+                    self.limiter.discover.base()
+        self.assertEqual(self.sys.mutations, [])
+
+    def test_same_volume_rejected_even_with_distinct_paths(self):
+        for info in (self.sys.info, self.sys.source):
+            info['Mounts'][0].update(Type='volume', Name='shared-neo4j-data')
+        with self.assertRaisesRegex(limits.LimitError, '共享/重叠'):
+            self.limiter.discover.base()
+
+    def test_distinct_volumes_are_discovered(self):
+        self.sys.info['Mounts'][0].update(Type='volume', Name='test-data')
+        self.sys.source['Mounts'][0].update(Type='volume', Name='source-data')
+        base = self.limiter.discover.base()
+        self.assertTrue(base['storage']['independent'])
+        self.assertEqual(base['storage']['target']['volume'], 'test-data')
+
+    def test_bind_mount_alias_same_filesystem_root_is_rejected(self):
+        original = self.sys.run
+
+        def aliased(argv, **kwargs):
+            if argv[0] == 'findmnt' and 'TARGET,FSROOT,MAJ:MIN,FSTYPE' in argv and argv[3] == DATA_SOURCE:
+                return {'filesystems': [{'target': DATA_SOURCE, 'fsroot': '/srv/neo4j-source/data',
+                                         'fstype': 'ext4', 'maj:min': '8:1'}]}
+            return original(argv, **kwargs)
+
+        with patch.object(self.sys, 'run', side_effect=aliased):
+            with self.assertRaisesRegex(limits.LimitError, '共享/重叠'):
+                self.limiter.discover.base()
+
+    def test_source_data_mounted_elsewhere_in_target_is_rejected(self):
+        self.sys.info['Mounts'].append({'Type': 'bind', 'Source': '/srv/neo4j-source/data', 'Destination': '/logs'})
+        with self.assertRaisesRegex(limits.LimitError, '共享/重叠'):
+            self.limiter.discover.base()
+
+    def test_nested_data_mount_and_overlay_storage_rejected(self):
+        self.sys.info['Mounts'].append({'Type': 'bind', 'Source': '/srv/other', 'Destination': '/data/databases'})
+        with self.assertRaisesRegex(limits.LimitError, '嵌套挂载'):
+            self.limiter.discover.base()
+        self.sys.info['Mounts'] = []
+        with self.assertRaisesRegex(limits.LimitError, '/data'):
+            self.limiter.discover.base()
+
+    def test_host_port_discovery_and_explicit_ambiguity_resolution(self):
+        bindings = self.sys.info['NetworkSettings']['Ports']['7687/tcp']
+        bindings[0].update(HostIp='0.0.0.0', HostPort='40001')
+        self.base = self.limiter.discover.base()
+        network = self.limiter.discover.network(self.base)
+        self.assertEqual(network['published'], '127.0.0.1:40001')
+        bindings.append({'HostIp': '127.0.0.1', 'HostPort': '40002'})
+        self.base = self.limiter.discover.base()
+        with self.assertRaisesRegex(limits.LimitError, '歧义'):
+            self.limiter.discover.network(self.base)
+        self.limiter.discover.host_bolt_port = 40002
+        network = self.limiter.discover.network(self.base)
+        self.assertEqual(network['host_port'], 40002)
+
+    def test_nonstandard_bolt_port_used_in_every_filter(self):
+        self.sys.info['NetworkSettings']['Ports'] = {'9999/tcp': [{'HostIp': '127.0.0.1', 'HostPort': '45000'}]}
+        self.limiter.discover.bolt_port = 9999
+        self.base = self.limiter.discover.base()
+        plan = self.limiter.network_set(self.state, self.base, profile(), dry_run=True)
+        for command in plan['commands']:
+            if 'flower' in command:
+                self.assertIn('9999', command)
+                self.assertNotIn('7687', command)
+        self.assertEqual(self.sys.mutations, [])
+
+    def test_network_can_run_when_io_controller_is_missing(self):
+        exists = self.sys.exists
+        with patch.object(self.sys, 'exists', side_effect=lambda p: False if p.endswith('/io.max') else exists(p)):
+            self.assertTrue(self.apply_network()['rules_configured'])
+            status = self.limiter.status(self.state, self.base)
+        self.assertTrue(status['network']['supported'])
+        self.assertFalse(status['disk']['supported'])
+
+    def test_disk_can_run_without_bolt_mapping(self):
+        self.sys.info['NetworkSettings']['Ports'] = {}
+        self.limiter.disk_set(self.state, self.base, {'rbps': 80_000_000, 'wbps': 50_000_000})
+        self.assertEqual(self.sys.ios['8:0']['rbps'], '80000000')
+        self.assertEqual(self.sys.ios['8:0']['wbps'], '50000000')
+        self.assertFalse(self.probe.called)
+
+    def test_first_single_direction_leaves_other_direction_unlimited(self):
+        args = limits.build_parser().parse_args(['--container', TARGET, 'network', 'set', '--request-mbps', '12'])
+        self.assertEqual(limits.merge_network(None, args), profile(12, 0, 0))
+
+    def test_delay_only_update_preserves_both_rates(self):
+        self.apply_network(profile(10, 50, 20))
+        args = limits.build_parser().parse_args(['--container', TARGET, 'network', 'set', '--extra-rtt-ms', '40'])
+        config = limits.merge_network(self.state['network']['config'], args)
+        self.limiter.network_set(self.state, self.base, config)
+        self.assertEqual(config, profile(10, 50, 40))
+
+    def test_restart_status_marks_stale_and_dry_reapply_never_mutates(self):
+        self.apply_network()
+        self.sys.info['State']['StartedAt'] = 'restart'
+        base = self.limiter.discover.base()
+        status = self.limiter.status(self.state, base)
+        self.assertTrue(status['network']['stale'])
+        before = len(self.sys.mutations)
+        with self.assertRaisesRegex(limits.LimitError, '旧 veth'):
+            self.limiter.network_set(self.state, base, profile(), dry_run=True, reapply=True)
+        self.assertEqual(len(self.sys.mutations), before)
+
+    def test_surviving_old_namespace_blocks_reapply_even_when_host_veth_gone(self):
+        self.apply_network()
+        self.sys.old_veth_present = False
+        with patch.object(self.sys, 'network_namespace_inodes', return_value=[20]):
+            self.assertFalse(self.limiter.old_network_gone(self.state['network']))
+
+    def test_cli_rejects_copied_component_and_container_state(self):
+        self.apply_network()
+        self.store.state['container_id'] = SOURCE_ID
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(limits.main(['--container', TARGET, 'status'], system=self.sys, store=self.store, limiter=self.limiter), 2)
+        self.store.state['container_id'] = TARGET_ID
+        self.store.state['network']['binding']['generation']['id'] = SOURCE_ID
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(limits.main(['--container', TARGET, 'status'], system=self.sys, store=self.store, limiter=self.limiter), 2)
+
+    def test_restore_history_preserves_original_configuration_and_binding(self):
+        self.apply_network()
+        self.limiter.disk_set(self.state, self.base, {'rbps': 80_000_000})
+        self.limiter.network_restore(self.state, self.base)
+        self.limiter.disk_restore(self.state, self.base)
+        history = self.state['history']
+        self.assertEqual([(x['component'], x['operation']) for x in history],
+                         [('network', 'set'), ('disk', 'set'), ('network', 'restore'), ('disk', 'restore')])
+        self.assertEqual(history[-1]['previous']['baseline']['rbps'], 'max')
+        self.assertEqual(history[-2]['previous']['binding']['generation']['id'], TARGET_ID)
+
+    def test_disk_restore_failure_keeps_pending_writes_and_baseline(self):
+        self.limiter.disk_set(self.state, self.base, {'rbps': 1000})
+        with patch.object(self.sys, 'write', side_effect=limits.LimitError('permission denied')):
+            with self.assertRaisesRegex(limits.LimitError, '保留原值'):
+                self.limiter.disk_restore(self.state, self.base)
+        self.assertEqual(self.state['disk']['phase'], 'conflict_or_partial')
+        self.assertEqual(self.state['disk']['pending_writes'], {'rbps': 'max'})
+        self.assertEqual(self.state['disk']['baseline']['rbps'], 'max')
+
+    def test_disk_partial_set_is_not_reported_as_configured(self):
+        write = self.sys.write
+
+        def partial(path, value):
+            write(path, value.split(' wbps=')[0])
+            raise limits.LimitError('partial simulated')
+
+        with patch.object(self.sys, 'write', side_effect=partial):
+            with self.assertRaisesRegex(limits.LimitError, '未完成'):
+                self.limiter.disk_set(self.state, self.base, {'rbps': 1000, 'wbps': 2000})
+        self.assertEqual(self.state['disk']['phase'], 'conflict_or_partial')
+
+    def test_status_and_dryrun_all_cli_paths_do_not_open_sockets_or_write_state(self):
+        with contextlib.redirect_stdout(io.StringIO()), patch.object(limits.socket, 'create_connection') as connect:
+            for command in (['status', '--json'], ['--dry-run', 'network', 'set', '--mbps', '100'],
+                            ['--dry-run', 'disk', 'set', '--read-mbs', '80', '--write-mbs', '50'],
+                            ['--dry-run', 'network', 'restore'], ['--dry-run', 'disk', 'restore'],
+                            ['--dry-run', 'reapply']):
+                self.assertEqual(limits.main(['--container', TARGET, *command], system=self.sys, store=self.store, limiter=self.limiter), 0)
+        connect.assert_not_called()
+        self.assertEqual(self.sys.mutations, [])
+        self.assertEqual(self.store.saves, [])
+        self.assertEqual(self.store.locks, 0)
+
+    def test_store_uses_id_filename_and_refuses_foreign_state(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = limits.Store(Path(temp) / 'state', TARGET_ID)
+            foreign = limits.Store(store.directory, SOURCE_ID)
+            with store.lock():
+                store.save({'version': limits.VERSION, 'container_id': TARGET_ID})
+                foreign.save({'version': limits.VERSION, 'container_id': SOURCE_ID})
+            self.assertNotEqual(store.path, foreign.path)
+            with store.lock():
+                store.save({'version': limits.VERSION, 'container_id': SOURCE_ID})
+            with self.assertRaisesRegex(limits.LimitError, '不匹配'):
+                store.load()
+
+    def test_post_install_probe_failure_reports_unverified_with_rules_retained(self):
+        self.probe.side_effect = [{'path_confirmed': True}, limits.LimitError('probe timeout')]
+        plan = self.apply_network()
+        self.assertTrue(plan['rules_configured'])
+        self.assertFalse(plan['traffic_check']['verified'])
+        self.assertEqual(self.state['network']['phase'], 'active')
+
+
+if __name__ == '__main__':
     unittest.main()

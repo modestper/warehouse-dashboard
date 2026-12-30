@@ -259,7 +259,7 @@ def final_output_metrics(records, context_stats, wall_ms):
         by_category={category: _query_group_metrics(rows) for category, rows in sorted(by_category.items())})
 
 
-def print_summary(summary):
+def print_summary(summary, *, include_context_log=True):
     def metric(value):
         return f'{value:.3f}' if value is not None else 'N/A'
 
@@ -301,7 +301,8 @@ def print_summary(summary):
     if summary.get('output_dir'):
         output = Path(summary['output_dir'])
         print(f"\n查询日志: {output / 'queries.jsonl'}")
-        print(f"上下文日志: {output / 'contexts.jsonl'}")
+        if include_context_log:
+            print(f"上下文日志: {output / 'contexts.jsonl'}")
         print(f"汇总日志: {output / 'summary.json'}")
 
 
